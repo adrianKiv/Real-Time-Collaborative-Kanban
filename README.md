@@ -1,5 +1,9 @@
 # Real-Time Collaborative Kanban
 
+[![Architecture diagram of adriankiv/real-time-collaborative-kanban](https://gitdiagram.com/adriankiv/real-time-collaborative-kanban/diagram.png)](https://gitdiagram.com/adriankiv/real-time-collaborative-kanban?utm_source=readme&utm_medium=picture)
+
+[![Architecture diagram](https://gitdiagram.com/diagram-badge.svg)](https://gitdiagram.com/adriankiv/real-time-collaborative-kanban?utm_source=readme&utm_medium=badge)
+
 A full-stack Kanban workspace for creating boards, organizing work into columns, and collaborating with teammates. Task changes are persisted through a REST API and broadcast to connected board members over WebSockets.
 
 ## Highlights
