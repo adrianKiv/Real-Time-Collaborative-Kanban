@@ -15,7 +15,7 @@ import {
   sortableKeyboardCoordinates,
   SortableContext,
 } from '@dnd-kit/sortable'
-import { ArrowLeft, GripVertical, Loader2, Pencil, Plus, Trash2, UserPlus, X } from 'lucide-react'
+import { ArrowLeft, GripVertical, History, Loader2, Pencil, Plus, Search, Trash2, UserPlus, Users, X } from 'lucide-react'
 import api, { errorMessage } from '../api/axios.js'
 import { useAuth } from '../context/AuthContext.jsx'
 import BoardSettingsModal from '../components/BoardSettingsModal.jsx'
@@ -27,10 +27,10 @@ import KanbanColumn, {
 import TaskCard, { Avatar } from '../components/TaskCard.jsx'
 import TaskModal from '../components/TaskModal.jsx'
 import InviteMemberModal from '../components/InviteMemberModal.jsx'
+import ConfirmDialog from '../components/ConfirmDialog.jsx'
 import { positionBetween } from '../utils/helpers.js'
+import { byPosition, normalizeColumns, planTaskMove, replaceTask, whereToInsert } from '../utils/board.js'
 import useBoardWebSocket from '../hooks/useBoardWebSocket.js'
-
-const byPosition = (a, b) => a.position - b.position
 
 function boardCollisionDetection(args) {
   if (args.active.data.current?.type === 'column') {
@@ -42,21 +42,35 @@ function boardCollisionDetection(args) {
   return closestCorners(args)
 }
 
-function normalizeColumns(columns = []) {
-  return [...columns]
-    .sort(byPosition)
-    .map((column) => ({ ...column, tasks: [...(column.tasks ?? [])].sort(byPosition) }))
+const ACTIVITY_TEXT = {
+  'task.created': 'created a task',
+  'task.updated': 'updated a task',
+  'task.moved': 'moved a task',
+  'task.deleted': 'deleted a task',
+  'column.created': 'added a column',
+  'column.updated': 'renamed a column',
+  'column.moved': 'reordered columns',
+  'column.deleted': 'deleted a column',
+  'member.added': 'invited a member',
+  'member.role_changed': 'changed a role',
+  'member.removed': 'removed a member',
+  'member.left': 'left the board',
+  'board.updated': 'updated the board',
 }
 
-function replaceTask(columns, saved) {
-  return columns.map((column) => {
-    const hasTask = column.tasks.some((task) => task.id === saved.id)
-    if (column.id !== saved.column_id) {
-      return hasTask ? { ...column, tasks: column.tasks.filter((task) => task.id !== saved.id) } : column
-    }
-    const others = column.tasks.filter((task) => task.id !== saved.id)
-    return { ...column, tasks: [...others, saved].sort(byPosition) }
-  })
+function activityText(activity) {
+  return ACTIVITY_TEXT[activity.action] ?? activity.action
+}
+
+function timeAgo(iso) {
+  if (!iso) return ''
+  const then = new Date(iso).getTime()
+  if (Number.isNaN(then)) return ''
+  const seconds = Math.round((Date.now() - then) / 1000)
+  if (seconds < 45) return 'just now'
+  if (seconds < 3600) return `${Math.round(seconds / 60)}m ago`
+  if (seconds < 86400) return `${Math.round(seconds / 3600)}h ago`
+  return new Date(then).toLocaleDateString()
 }
 
 export default function BoardView() {
@@ -69,11 +83,18 @@ export default function BoardView() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [banner, setBanner] = useState('')
+  const [realtimeDown, setRealtimeDown] = useState(false)
+  const [onlineIds, setOnlineIds] = useState([])
+  const [query, setQuery] = useState('')
+  const [activities, setActivities] = useState([])
+  const [activityOpen, setActivityOpen] = useState(false)
   const [activeId, setActiveId] = useState(null)
   const [activeColumnId, setActiveColumnId] = useState(null)
   const [inviteOpen, setInviteOpen] = useState(false)
   const [boardSettingsOpen, setBoardSettingsOpen] = useState(false)
   const [deletingBoard, setDeletingBoard] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState(null)
+  const [deleteBusy, setDeleteBusy] = useState(false)
   const [taskModal, setTaskModal] = useState({ open: false, task: null, columnId: null, columnTitle: '' })
   const [newColumn, setNewColumn] = useState({ open: false, title: '', busy: false })
   const previouslyConnected = useRef(false)
@@ -167,10 +188,44 @@ export default function BoardView() {
           }
         })
         break
+      case 'MEMBER_UPDATED':
+        setBoard((previous) =>
+          previous
+            ? {
+                ...previous,
+                members: (previous.members ?? []).map((member) =>
+                  member.user_id === payload.user_id ? payload : member,
+                ),
+              }
+            : previous,
+        )
+        break
+      case 'MEMBER_REMOVED':
+        if (user && payload.user_id === user.id) {
+          navigate('/', { replace: true })
+          break
+        }
+        setBoard((previous) =>
+          previous
+            ? {
+                ...previous,
+                members: (previous.members ?? []).filter(
+                  (member) => member.user_id !== payload.user_id,
+                ),
+              }
+            : previous,
+        )
+        break
+      case 'PRESENCE':
+        setOnlineIds(Array.isArray(payload.user_ids) ? payload.user_ids : [])
+        break
+      case 'ACTIVITY_CREATED':
+        setActivities((previous) => [payload, ...previous].slice(0, 50))
+        break
       default:
         break
     }
-  }, [navigate])
+  }, [navigate, user])
 
   const activeBoardId =
     !loading && board && String(board.id) === String(boardId) ? boardId : null
@@ -181,6 +236,37 @@ export default function BoardView() {
     if (previouslyConnected.current) loadBoard()
     previouslyConnected.current = true
   }, [isLive, loadBoard])
+
+  // Warn only after the socket has been down a few seconds, so an ordinary
+  // reconnect does not flash a banner.
+  useEffect(() => {
+    if (isLive) {
+      setRealtimeDown(false)
+      return undefined
+    }
+    const timer = setTimeout(() => setRealtimeDown(true), 3000)
+    return () => clearTimeout(timer)
+  }, [isLive])
+
+  useEffect(() => {
+    if (!isLive) setOnlineIds([])
+  }, [isLive])
+
+  // Activity trail: one fetch on entry, then appended live from ACTIVITY_CREATED.
+  useEffect(() => {
+    let cancelled = false
+    api
+      .get(`/boards/${boardId}/activities`, { params: { limit: 50 } })
+      .then(({ data }) => {
+        if (!cancelled) setActivities(data.data.activities ?? [])
+      })
+      .catch(() => {
+        if (!cancelled) setActivities([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [boardId])
 
   // A move failure reverts the optimistic card and shows a short-lived banner.
   useEffect(() => {
@@ -295,9 +381,7 @@ export default function BoardView() {
     if (!over || active.id === over.id) return
 
     const taskId = Number(active.id)
-    const source = columns.find((column) => column.tasks.some((task) => task.id === taskId))
-    if (!source) return
-    const task = source.tasks.find((item) => item.id === taskId)
+    if (!columns.some((column) => column.tasks.some((task) => task.id === taskId))) return
 
     let targetId
     const overIsColumn =
@@ -319,60 +403,22 @@ export default function BoardView() {
     const target = columns.find((column) => column.id === targetId)
     if (!target) return
 
-    // Neighbours are taken from the target column without the dragged card.
-    const remaining = target.tasks.filter((item) => item.id !== taskId)
-    let insertAt
-    if (overIsColumn) {
-      insertAt = remaining.length
-    } else {
-      const overIndex = remaining.findIndex((item) => item.id === Number(over.id))
-      insertAt = overIndex === -1 ? remaining.length : overIndex
-      if (source.id === target.id) {
-        const fromIndex = target.tasks.findIndex((item) => item.id === taskId)
-        const hoverIndex = target.tasks.findIndex((item) => item.id === Number(over.id))
-        if (hoverIndex > fromIndex) insertAt = overIndex + 1
-      }
-    }
+    // Slot the card is dropped into: end of the column, or before the card it
+    // hovered. Same-column downward drags land after the hovered card.
+    const insertAt = overIsColumn
+      ? target.tasks.filter((item) => item.id !== taskId).length
+      : whereToInsert(target.tasks, taskId, over.id)
 
-    // Fractional indexing: slip the card between its two new neighbours.
-    const newPosition = positionBetween(
-      insertAt > 0 ? remaining[insertAt - 1].position : null,
-      insertAt < remaining.length ? remaining[insertAt].position : null,
-    )
-    const ordered = [
-      ...remaining.slice(0, insertAt),
-      { ...task, column_id: target.id, position: newPosition },
-      ...remaining.slice(insertAt),
-    ].sort(byPosition)
-
-    // Dropping a card back onto its own slot must not hit the API.
-    if (
-      source.id === target.id &&
-      target.tasks.map((item) => item.id).join() === ordered.map((item) => item.id).join()
-    ) {
-      return
-    }
+    const plan = planTaskMove(columns, taskId, target.id, insertAt)
+    if (!plan) return
 
     const snapshot = columns
-    setColumns((prev) =>
-      prev.map((column) => {
-        if (column.id === source.id && source.id === target.id) {
-          return { ...column, tasks: ordered }
-        }
-        if (column.id === source.id) {
-          return { ...column, tasks: column.tasks.filter((item) => item.id !== taskId) }
-        }
-        if (column.id === target.id) {
-          return { ...column, tasks: ordered }
-        }
-        return column
-      }),
-    )
+    setColumns(plan.columns)
 
     try {
       const { data } = await api.patch(`/tasks/${taskId}/move`, {
         to_column_id: target.id,
-        new_position: newPosition,
+        new_position: plan.newPosition,
       })
       setColumns((prev) => replaceTask(prev, data.data.task))
     } catch (err) {
@@ -385,8 +431,17 @@ export default function BoardView() {
 
   async function saveTask(payload, task) {
     if (task) {
-      const { data } = await api.put(`/tasks/${task.id}`, payload)
-      setColumns((prev) => replaceTask(prev, data.data.task))
+      // Paint the edit immediately; roll back to the previous columns on failure.
+      const snapshot = columns
+      setColumns((prev) => replaceTask(prev, { ...task, ...payload }))
+      try {
+        const { data } = await api.put(`/tasks/${task.id}`, payload)
+        setColumns((prev) => replaceTask(prev, data.data.task))
+      } catch (err) {
+        setColumns(snapshot)
+        setBanner(errorMessage(err, 'Could not save the task — change reverted'))
+        throw err
+      }
       return
     }
     const { data } = await api.post(`/columns/${taskModal.columnId}/tasks`, payload)
@@ -435,39 +490,72 @@ export default function BoardView() {
     )
   }
 
-  async function deleteColumn(column) {
-    const confirmed = window.confirm(
-      `Delete "${column.title}" and all of its tasks? This cannot be undone.`,
-    )
-    if (!confirmed) return
+  function deleteColumn(column) {
+    const count = column.tasks?.length ?? 0
+    setPendingDelete({
+      kind: 'column',
+      column,
+      title: `Delete “${column.title}”?`,
+      description:
+        'The column is removed from this board for everyone, along with every task inside it.',
+      detail:
+        count === 0
+          ? 'This column has no tasks.'
+          : `${count} task${count === 1 ? '' : 's'} will be deleted too. This cannot be undone.`,
+      confirmLabel: 'Delete column',
+    })
+  }
+
+  async function deleteBoard() {
+    // Read the live column state, not board.columns: deleting a column only
+    // updates the columns array, so board.columns can lag behind by one.
+    const tasks = columns.reduce((total, column) => total + (column.tasks?.length ?? 0), 0)
+    setPendingDelete({
+      kind: 'board',
+      title: `Delete “${board.title}”?`,
+      description:
+        'Everyone on the board loses access, and all columns, tasks and activity history go with it.',
+      detail: `${columns.length} column${columns.length === 1 ? '' : 's'} and ${tasks} task${
+        tasks === 1 ? '' : 's'
+      } will be deleted. This cannot be undone.`,
+      confirmLabel: 'Delete board',
+    })
+  }
+
+  async function confirmDelete() {
+    if (!pendingDelete) return
+    setDeleteBusy(true)
 
     try {
-      await api.delete(`/columns/${column.id}`)
-      setColumns((previous) => previous.filter((item) => item.id !== column.id))
+      if (pendingDelete.kind === 'column') {
+        await api.delete(`/columns/${pendingDelete.column.id}`)
+        setColumns((previous) => previous.filter((item) => item.id !== pendingDelete.column.id))
+        setPendingDelete(null)
+        setDeleteBusy(false)
+        return
+      }
+
+      setDeletingBoard(true)
+      await api.delete(`/boards/${boardId}`)
+      navigate('/', { replace: true })
     } catch (err) {
-      setBanner(errorMessage(err, 'Unable to delete the column'))
+      setBanner(
+        errorMessage(
+          err,
+          pendingDelete.kind === 'column'
+            ? 'Unable to delete the column'
+            : 'Unable to delete the board',
+        ),
+      )
+      setDeletingBoard(false)
+      setPendingDelete(null)
+      setDeleteBusy(false)
     }
   }
 
   async function saveBoard(payload) {
     const { data } = await api.put(`/boards/${boardId}`, payload)
     setBoard(data.data.board)
-  }
-
-  async function deleteBoard() {
-    const confirmed = window.confirm(
-      `Delete "${board.title}" and all of its columns and tasks? This cannot be undone.`,
-    )
-    if (!confirmed) return
-
-    setDeletingBoard(true)
-    try {
-      await api.delete(`/boards/${boardId}`)
-      navigate('/', { replace: true })
-    } catch (err) {
-      setBanner(errorMessage(err, 'Unable to delete the board'))
-      setDeletingBoard(false)
-    }
   }
 
   async function inviteMember(email) {
@@ -484,6 +572,35 @@ export default function BoardView() {
           }
         : prev,
     )
+  }
+
+  async function updateMemberRole(userId, role) {
+    const { data } = await api.put(`/boards/${boardId}/members/${userId}`, { role })
+    const member = data.data.member
+    setBoard((prev) =>
+      prev
+        ? {
+            ...prev,
+            members: (prev.members ?? []).map((item) =>
+              item.user_id === member.user_id ? member : item,
+            ),
+          }
+        : prev,
+    )
+  }
+
+  async function removeMember(userId) {
+    await api.delete(`/boards/${boardId}/members/${userId}`)
+    setBoard((prev) =>
+      prev
+        ? { ...prev, members: (prev.members ?? []).filter((item) => item.user_id !== userId) }
+        : prev,
+    )
+  }
+
+  async function leaveBoard() {
+    await removeMember(user.id)
+    navigate('/', { replace: true })
   }
 
   // ---- render ------------------------------------------------------------
@@ -511,6 +628,21 @@ export default function BoardView() {
   }
 
   const members = board.members ?? []
+  const online = new Set(onlineIds)
+  const onlineCount = members.filter((member) => online.has(member.user_id)).length
+
+  // Search is a view filter only: the drag handlers keep using `columns`, so a
+  // drop still lands relative to the full list.
+  const needle = query.trim().toLowerCase()
+  const matchesQuery = (task) =>
+    [task.title, task.description, task.priority, task.assignee?.name].some((value) =>
+      (value ?? '').toLowerCase().includes(needle),
+    )
+  const visibleColumns = needle
+    ? columns.map((column) => ({ ...column, tasks: column.tasks.filter(matchesQuery) }))
+    : columns
+  const visibleTaskCount = visibleColumns.reduce((total, column) => total + column.tasks.length, 0)
+  const totalTaskCount = columns.reduce((total, column) => total + column.tasks.length, 0)
 
   return (
     <div className="flex h-full min-h-screen flex-col">
@@ -553,11 +685,18 @@ export default function BoardView() {
             </span>
             <div className="flex -space-x-2">
               {members.slice(0, 5).map((member) => (
-                <span key={member.user_id} className="rounded-full ring-2 ring-ink">
+                <span
+                  key={member.user_id}
+                  className={`rounded-full ring-2 ${
+                    online.has(member.user_id) ? 'ring-emerald-400/70' : 'ring-ink'
+                  }`}
+                >
                   <Avatar
                     user={member.user}
                     size="md"
-                    title={`${member.user?.name ?? 'Member'} · ${member.role}`}
+                    title={`${member.user?.name ?? 'Member'} · ${member.role}${
+                      online.has(member.user_id) ? ' · online' : ''
+                    }`}
                   />
                 </span>
               ))}
@@ -567,6 +706,46 @@ export default function BoardView() {
                 </span>
               )}
             </div>
+
+            {onlineCount > 0 && (
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-1 text-[10px] font-medium text-emerald-300"
+                title={`${onlineCount} of ${members.length} members online`}
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                {onlineCount} online
+              </span>
+            )}
+
+            <label className="relative">
+              <span className="sr-only">Search tasks</span>
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+              <input
+                type="search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Search tasks…"
+                className="w-40 rounded-lg border border-edge bg-panel/70 py-1.5 pl-8 pr-2 text-xs text-slate-200 outline-none placeholder:text-slate-500 focus:border-brand focus:ring-2 focus:ring-brand/30 sm:w-52"
+              />
+            </label>
+
+            <button
+              type="button"
+              onClick={() => setBoardSettingsOpen(true)}
+              className="flex items-center gap-1.5 rounded-lg border border-edge bg-panel/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-brand/50 hover:text-foreground"
+            >
+              <Users className="h-3.5 w-3.5" /> Members
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActivityOpen(true)}
+              aria-expanded={activityOpen}
+              aria-controls="activity-panel"
+              className="flex items-center gap-1.5 rounded-lg border border-edge bg-panel/70 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:border-brand/50 hover:text-foreground"
+            >
+              <History className="h-3.5 w-3.5" /> Activity
+            </button>
 
             {isAdmin && (
               <>
@@ -603,6 +782,26 @@ export default function BoardView() {
         </div>
       </header>
 
+      {realtimeDown && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="border-b border-amber-500/30 bg-amber-500/10 px-4 py-1.5 text-center text-[11px] text-amber-200"
+        >
+          Realtime connection lost — changes may not sync until it reconnects.
+        </div>
+      )}
+
+      {needle && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="border-b border-edge/60 bg-panel/40 px-4 py-1.5 text-center text-[11px] text-muted"
+        >
+          Showing {visibleTaskCount} of {totalTaskCount} tasks matching “{query.trim()}”
+        </div>
+      )}
+
       <main className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <DndContext
           sensors={sensors}
@@ -632,10 +831,10 @@ export default function BoardView() {
               className="flex h-full w-max min-w-full items-stretch gap-4 px-4 py-5 sm:px-6"
             >
               <SortableContext
-                items={columns.map((column) => columnSortableId(column.id))}
+                items={visibleColumns.map((column) => columnSortableId(column.id))}
                 strategy={horizontalListSortingStrategy}
               >
-                {columns.map((column) => (
+                {visibleColumns.map((column) => (
                   <KanbanColumn
                     key={column.id}
                     column={column}
@@ -762,11 +961,75 @@ export default function BoardView() {
         onDelete={deleteTask}
       />
 
+      {activityOpen && (
+        <div className="fixed inset-0 z-40 flex justify-end">
+          <div
+            className="absolute inset-0 bg-black/60 backdrop-blur-sm"
+            onClick={() => setActivityOpen(false)}
+            aria-hidden="true"
+          />
+          <aside
+            id="activity-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Board activity"
+            className="relative z-10 flex h-full w-full max-w-sm flex-col border-l border-edge bg-panel shadow-2xl shadow-black/60"
+          >
+            <header className="flex items-center justify-between border-b border-edge/60 px-4 py-3">
+              <h2 className="text-sm font-semibold text-slate-100">Activity</h2>
+              <button
+                type="button"
+                onClick={() => setActivityOpen(false)}
+                aria-label="Close activity"
+                className="rounded-md p-1 text-slate-500 transition hover:bg-white/5 hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </header>
+
+            <ul className="flex-1 space-y-3 overflow-y-auto px-4 py-3">
+              {activities.length === 0 ? (
+                <li className="text-xs text-muted">No activity recorded yet.</li>
+              ) : (
+                activities.map((activity) => {
+                  const actor = members.find((member) => member.user_id === activity.actor_id)
+                  return (
+                    <li key={activity.id} className="flex gap-2 text-xs">
+                      <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-brand/70" />
+                      <div className="min-w-0">
+                        <p className="text-slate-200">
+                          <span className="font-medium text-slate-100">
+                            {actor?.user?.name ?? `User #${activity.actor_id}`}
+                          </span>{' '}
+                          {activityText(activity)}
+                        </p>
+                        {activity.summary && (
+                          <p className="truncate text-muted" title={activity.summary}>
+                            {activity.summary}
+                          </p>
+                        )}
+                        <p className="text-[10px] text-slate-500">
+                          {timeAgo(activity.created_at)}
+                        </p>
+                      </div>
+                    </li>
+                  )
+                })
+              )}
+            </ul>
+          </aside>
+        </div>
+      )}
+
       <BoardSettingsModal
         open={boardSettingsOpen}
         board={board}
+        currentUserId={user?.id}
         onClose={() => setBoardSettingsOpen(false)}
         onSave={saveBoard}
+        onUpdateRole={updateMemberRole}
+        onRemoveMember={removeMember}
+        onLeaveBoard={leaveBoard}
       />
 
       <InviteMemberModal
@@ -774,6 +1037,19 @@ export default function BoardView() {
         boardTitle={board.title}
         onClose={() => setInviteOpen(false)}
         onInvite={inviteMember}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingDelete)}
+        title={pendingDelete?.title ?? ''}
+        description={pendingDelete?.description ?? ''}
+        detail={pendingDelete?.detail}
+        confirmLabel={pendingDelete?.confirmLabel ?? 'Delete'}
+        busy={deleteBusy}
+        onConfirm={confirmDelete}
+        onClose={() => {
+          if (!deleteBusy) setPendingDelete(null)
+        }}
       />
     </div>
   )

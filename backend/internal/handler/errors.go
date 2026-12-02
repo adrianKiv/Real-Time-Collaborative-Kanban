@@ -29,7 +29,8 @@ func respondServiceError(c *gin.Context, err error) {
 	case errors.Is(err, service.ErrBoardNotFound),
 		errors.Is(err, service.ErrColumnNotFound),
 		errors.Is(err, service.ErrTaskNotFound),
-		errors.Is(err, service.ErrMemberNotFound):
+		errors.Is(err, service.ErrMemberNotFound),
+		errors.Is(err, service.ErrBoardMemberNotFound):
 		utils.Fail(c, http.StatusNotFound, err.Error())
 
 	case errors.Is(err, service.ErrForbidden),
@@ -38,12 +39,14 @@ func respondServiceError(c *gin.Context, err error) {
 		utils.Fail(c, http.StatusForbidden, err.Error())
 
 	case errors.Is(err, service.ErrAlreadyMember),
-		errors.Is(err, service.ErrColumnBoardMismatch):
+		errors.Is(err, service.ErrColumnBoardMismatch),
+		errors.Is(err, service.ErrLastAdmin):
 		utils.Fail(c, http.StatusConflict, err.Error())
 
 	case errors.Is(err, service.ErrTitleRequired),
 		errors.Is(err, service.ErrInvalidPrior),
-		errors.Is(err, service.ErrInvalidPosition):
+		errors.Is(err, service.ErrInvalidPosition),
+		errors.Is(err, service.ErrInvalidRole):
 		utils.Fail(c, http.StatusBadRequest, err.Error())
 
 	default:

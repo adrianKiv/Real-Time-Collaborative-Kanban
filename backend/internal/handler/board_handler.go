@@ -2,12 +2,19 @@ package handler
 
 import (
 	"net/http"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 
 	"kanban/internal/middleware"
+	"kanban/internal/repository"
 	"kanban/internal/service"
 	"kanban/internal/utils"
+)
+
+const (
+	defaultBoardPageSize = 50
+	maxBoardPageSize     = 100
 )
 
 type BoardHandler struct {
@@ -27,14 +34,46 @@ type inviteMemberRequest struct {
 	Email string `json:"email" binding:"required,email,max=190"`
 }
 
-// GET /api/boards
+// GET /api/boards?limit=50&cursor=...
 func (h *BoardHandler) List(c *gin.Context) {
-	boards, err := h.boards.List(c.Request.Context(), middleware.UserID(c))
+	page := repository.BoardPage{Limit: defaultBoardPageSize}
+
+	if raw := c.Query("limit"); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit <= 0 {
+			utils.Fail(c, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		if limit > maxBoardPageSize {
+			limit = maxBoardPageSize
+		}
+		page.Limit = limit
+	}
+
+	if raw := c.Query("cursor"); raw != "" {
+		createdAt, id, err := utils.DecodeCursor(raw)
+		if err != nil {
+			utils.Fail(c, http.StatusBadRequest, "invalid cursor")
+			return
+		}
+		page.After = &repository.BoardCursor{CreatedAtUnix: createdAt.UnixNano(), ID: id}
+	}
+
+	boards, err := h.boards.List(c.Request.Context(), middleware.UserID(c), page)
 	if err != nil {
 		respondServiceError(c, err)
 		return
 	}
-	utils.OK(c, gin.H{"boards": boards})
+
+	// A full page means there is very likely another one; the client keeps
+	// walking until it receives an empty list.
+	nextCursor := ""
+	if len(boards) == page.Limit {
+		last := boards[len(boards)-1]
+		nextCursor = utils.EncodeCursor(last.CreatedAt, last.ID)
+	}
+
+	utils.OK(c, gin.H{"boards": boards, "next_cursor": nextCursor})
 }
 
 // POST /api/boards
@@ -128,4 +167,51 @@ func (h *BoardHandler) AddMember(c *gin.Context) {
 		return
 	}
 	utils.Created(c, gin.H{"member": member})
+}
+
+type updateMemberRoleRequest struct {
+	Role string `json:"role" binding:"required,oneof=admin member"`
+}
+
+// PUT /api/boards/:id/members/:userId
+func (h *BoardHandler) UpdateMemberRole(c *gin.Context) {
+	boardID, ok := paramID(c, "id")
+	if !ok {
+		return
+	}
+	userID, ok := paramID(c, "userId")
+	if !ok {
+		return
+	}
+
+	var req updateMemberRoleRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.FailWithDetails(c, http.StatusBadRequest, "invalid request body", err.Error())
+		return
+	}
+
+	member, err := h.boards.UpdateMemberRole(c.Request.Context(), middleware.UserID(c), boardID, userID, req.Role)
+	if err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	utils.OK(c, gin.H{"member": member})
+}
+
+// DELETE /api/boards/:id/members/:userId — admins remove others, members leave.
+func (h *BoardHandler) RemoveMember(c *gin.Context) {
+	boardID, ok := paramID(c, "id")
+	if !ok {
+		return
+	}
+	userID, ok := paramID(c, "userId")
+	if !ok {
+		return
+	}
+
+	if err := h.boards.RemoveMember(c.Request.Context(), middleware.UserID(c), boardID, userID); err != nil {
+		respondServiceError(c, err)
+		return
+	}
+	utils.OK(c, gin.H{"removed_user_id": userID})
 }

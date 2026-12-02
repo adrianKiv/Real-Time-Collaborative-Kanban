@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Loader2, Trash2, X } from 'lucide-react'
 import { PRIORITIES, priorityStyles } from '../utils/helpers.js'
 import { errorMessage } from '../api/axios.js'
+import useModalA11y from '../hooks/useModalA11y.js'
 
 // yyyy-mm-dd for <input type="date">, from the API's RFC3339 timestamp.
 function toDateInput(iso) {
@@ -27,6 +28,7 @@ export default function TaskModal({ open, task, columnTitle, members, onClose, o
   const [busy, setBusy] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const submitLock = useRef(false)
+  const dialogRef = useModalA11y(open, onClose)
 
   // Reset the form whenever the modal opens for a different task.
   useEffect(() => {
@@ -43,15 +45,6 @@ export default function TaskModal({ open, task, columnTitle, members, onClose, o
     setConfirmDelete(false)
     submitLock.current = false
   }, [open, task])
-
-  useEffect(() => {
-    if (!open) return
-    const onKey = (event) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
 
   if (!open) return null
 
@@ -113,10 +106,17 @@ export default function TaskModal({ open, task, columnTitle, members, onClose, o
         onClick={onClose}
         aria-hidden="true"
       />
-      <div className="relative z-10 max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-edge/80 bg-panel shadow-2xl shadow-black/60 sm:rounded-2xl">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="task-modal-title"
+        tabIndex={-1}
+        className="relative z-10 max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-t-2xl border border-edge/80 bg-panel shadow-2xl shadow-black/60 sm:rounded-2xl"
+      >
         <header className="flex items-center justify-between gap-3 border-b border-edge/60 px-5 py-3.5">
           <div className="min-w-0">
-            <h2 className="text-sm font-semibold text-slate-100">
+            <h2 id="task-modal-title" className="text-sm font-semibold text-slate-100">
               {isEdit ? 'Edit task' : 'New task'}
             </h2>
             {columnTitle && <p className="truncate text-xs text-muted">in {columnTitle}</p>}
@@ -142,7 +142,7 @@ export default function TaskModal({ open, task, columnTitle, members, onClose, o
               Title
             </span>
             <input
-              autoFocus
+              data-autofocus
               required
               maxLength={200}
               value={form.title}

@@ -48,6 +48,8 @@ func Migrate(db *gorm.DB) error {
 		&models.BoardMember{},
 		&models.Column{},
 		&models.Task{},
+		&models.Activity{},
+		&models.RefreshToken{},
 	); err != nil {
 		return fmt.Errorf("auto migrate: %w", err)
 	}

@@ -16,6 +16,7 @@ type Config struct {
 	AppEnv         string
 	Port           string
 	AllowedOrigins []string
+	TrustedProxies []string
 	Database       DatabaseConfig
 	JWT            JWTConfig
 }
@@ -31,7 +32,12 @@ type DatabaseConfig struct {
 
 type JWTConfig struct {
 	Secret string
-	TTL    time.Duration
+	// TTL is the access-token lifetime. It is short (30 minutes by default)
+	// because a stolen token stops working quickly; long sessions are carried
+	// by the rotating refresh token instead.
+	TTL time.Duration
+	// RefreshTTL is the lifetime of a refresh token (30 days by default).
+	RefreshTTL time.Duration
 }
 
 // DSN builds a lib/pq style keyword connection string.
@@ -58,10 +64,15 @@ func Load() (*Config, error) {
 			SSLMode:  env("DB_SSLMODE", "disable"),
 		},
 		JWT: JWTConfig{
-			Secret: env("JWT_SECRET", ""),
-			TTL:    time.Duration(envInt("JWT_TTL_HOURS", 72)) * time.Hour,
+			Secret:     env("JWT_SECRET", ""),
+			TTL:        accessTTL(),
+			RefreshTTL: time.Duration(envInt("REFRESH_TTL_HOURS", 24*30)) * time.Hour,
 		},
 		AllowedOrigins: splitAndTrim(env("ALLOWED_ORIGINS", "http://localhost:5173")),
+		// Empty by default: gin then ignores X-Forwarded-For and uses the socket
+		// address, which keeps rate limiting honest. Set TRUSTED_PROXIES only
+		// when the API really sits behind a reverse proxy you control.
+		TrustedProxies: splitAndTrim(env("TRUSTED_PROXIES", "")),
 	}
 
 	if cfg.JWT.Secret == "" {
@@ -73,6 +84,19 @@ func Load() (*Config, error) {
 
 func (c *Config) IsProduction() bool {
 	return c.AppEnv == "production"
+}
+
+// accessTTL keeps short-lived access tokens. JWT_TTL_MINUTES is the knob;
+// JWT_TTL_HOURS is still honoured so existing deployments do not silently
+// change behaviour.
+func accessTTL() time.Duration {
+	if _, ok := os.LookupEnv("JWT_TTL_MINUTES"); ok {
+		return time.Duration(envInt("JWT_TTL_MINUTES", 30)) * time.Minute
+	}
+	if _, ok := os.LookupEnv("JWT_TTL_HOURS"); ok {
+		return time.Duration(envInt("JWT_TTL_HOURS", 72)) * time.Hour
+	}
+	return 30 * time.Minute
 }
 
 func env(key, fallback string) string {

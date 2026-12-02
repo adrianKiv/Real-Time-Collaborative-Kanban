@@ -1,6 +1,8 @@
 package utils
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"strconv"
 	"time"
@@ -19,9 +21,17 @@ type Claims struct {
 // GenerateToken signs an HS256 access token for the given user.
 func GenerateToken(userID uint, secret string, ttl time.Duration) (string, error) {
 	now := time.Now()
+	// A random jti keeps every issued token distinct even when two tokens are
+	// minted inside the same second (login followed by an immediate refresh).
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+
 	claims := Claims{
 		UserID: userID,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        hex.EncodeToString(buf),
 			Subject:   strconv.FormatUint(uint64(userID), 10),
 			IssuedAt:  jwt.NewNumericDate(now),
 			NotBefore: jwt.NewNumericDate(now),

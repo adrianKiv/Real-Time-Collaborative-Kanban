@@ -58,6 +58,41 @@ func readEvent(t *testing.T, conn *websocket.Conn) Event {
 	return evt
 }
 
+// readEventOfType skips unrelated frames (join/disconnect PRESENCE snapshots)
+// until the wanted event arrives.
+func readEventOfType(t *testing.T, conn *websocket.Conn, want string) Event {
+	t.Helper()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		_ = conn.SetReadDeadline(deadline)
+		var evt Event
+		if err := conn.ReadJSON(&evt); err != nil {
+			t.Fatalf("waiting for %s: %v", want, err)
+		}
+		if evt.Event == want {
+			return evt
+		}
+	}
+}
+
+// drainPresenceFrames consumes queued presence snapshots until the socket goes
+// quiet, failing if a real broadcast shows up.
+func drainPresenceFrames(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+
+	_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	for {
+		var evt Event
+		if err := conn.ReadJSON(&evt); err != nil {
+			return
+		}
+		if evt.Event != EventPresence {
+			t.Fatalf("unexpected event %q in quiet room", evt.Event)
+		}
+	}
+}
+
 func TestBroadcastOnlyReachesItsRoom(t *testing.T) {
 	hub := NewHub()
 	srv := testServer(hub)
@@ -79,10 +114,7 @@ func TestBroadcastOnlyReachesItsRoom(t *testing.T) {
 	})
 
 	for _, conn := range []*websocket.Conn{room7a, room7b} {
-		evt := readEvent(t, conn)
-		if evt.Event != EventTaskCreated {
-			t.Fatalf("event = %q, want %q", evt.Event, EventTaskCreated)
-		}
+		evt := readEventOfType(t, conn, EventTaskCreated)
 		if evt.SenderID != 99 {
 			t.Fatalf("sender_id = %d, want 99", evt.SenderID)
 		}
@@ -91,11 +123,8 @@ func TestBroadcastOnlyReachesItsRoom(t *testing.T) {
 		}
 	}
 
-	// The other room must stay silent.
-	_ = room8.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-	if _, _, err := room8.ReadMessage(); err == nil {
-		t.Fatalf("client in another room received the broadcast")
-	}
+	// The other room must stay silent (it may still see its own presence snapshot).
+	drainPresenceFrames(t, room8)
 }
 
 func TestAbruptDisconnectCleansRoom(t *testing.T) {

@@ -1,6 +1,6 @@
 import { useSortable } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import { CalendarDays, GripVertical, UserRound } from 'lucide-react'
+import { ArrowUpRight, CalendarDays, GripVertical, UserRound } from 'lucide-react'
 import { formatDueDate, initials, isOverdue, priorityStyles } from '../utils/helpers.js'
 
 export function PriorityBadge({ priority = 'medium' }) {
@@ -53,17 +53,32 @@ function TaskCardContent({
     <article
       ref={nodeRef}
       style={style}
-      {...attributes}
-      {...listeners}
+      role="group"
+      aria-label={task.title}
       onClick={() => {
         if (!overlay && !isDragging) onOpen?.(task)
       }}
-      className={`group cursor-grab touch-none rounded-xl border border-edge/80 bg-panel-2/90 p-3 text-left shadow-sm shadow-black/20 outline-none transition hover:border-brand/50 focus-visible:ring-2 focus-visible:ring-brand/40 active:cursor-grabbing ${
+      className={`group cursor-grab touch-none rounded-xl border border-edge/80 bg-panel-2/90 p-3 text-left shadow-sm shadow-black/20 outline-none transition hover:border-brand/50 active:cursor-grabbing ${
         isDragging ? 'opacity-40' : ''
       } ${overlay ? 'rotate-2 border-brand/60 shadow-xl shadow-black/50' : ''}`}
     >
       <div className="flex items-start gap-2">
-        <GripVertical className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500 group-hover:text-slate-300" />
+        {overlay ? (
+          <GripVertical className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" />
+        ) : (
+          // Keyboard drag lives on this handle, so the card itself stays a plain
+          // container and the open button below is a real, reachable button.
+          <button
+            type="button"
+            {...attributes}
+            {...listeners}
+            aria-label={`Move task: ${task.title}`}
+            title="Drag to move"
+            className="touch-none rounded p-0.5 text-slate-500 transition hover:bg-white/10 hover:text-slate-200 focus-visible:ring-2 focus-visible:ring-brand/50"
+          >
+            <GripVertical className="h-3.5 w-3.5" />
+          </button>
+        )}
         <div className="min-w-0 flex-1">
           <h4 className="text-sm font-medium leading-snug text-slate-100">{task.title}</h4>
           {task.description && (
@@ -88,7 +103,25 @@ function TaskCardContent({
             </span>
           )}
         </div>
-        <Avatar user={task.assignee} />
+        <div className="flex items-center gap-1.5">
+          {!overlay && (
+            <button
+              type="button"
+              aria-label={`Open task: ${task.title}`}
+              title="Open task"
+              onPointerDown={(event) => event.stopPropagation()}
+              onKeyDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.stopPropagation()
+                onOpen?.(task)
+              }}
+              className="rounded-md p-1 text-slate-500 opacity-0 transition hover:bg-white/10 hover:text-slate-100 focus:opacity-100 focus-visible:ring-2 focus-visible:ring-brand/50 group-hover:opacity-100"
+            >
+              <ArrowUpRight className="h-3.5 w-3.5" />
+            </button>
+          )}
+          <Avatar user={task.assignee} />
+        </div>
       </div>
     </article>
   )

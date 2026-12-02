@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"errors"
+	"time"
 
 	"gorm.io/gorm"
 
@@ -24,9 +25,12 @@ type BoardRepository interface {
 	// three default columns inside a single transaction.
 	CreateWithDefaults(ctx context.Context, board *models.Board) error
 	AddMember(ctx context.Context, member *models.BoardMember) error
+	UpdateMemberRole(ctx context.Context, boardID, userID uint, role string) error
+	RemoveMember(ctx context.Context, boardID, userID uint) error
+	CountAdmins(ctx context.Context, boardID uint) (int64, error)
 	FindMember(ctx context.Context, boardID, userID uint) (*models.BoardMember, error)
 	Exists(ctx context.Context, boardID uint) (bool, error)
-	ListForUser(ctx context.Context, userID uint) ([]models.Board, error)
+	ListForUser(ctx context.Context, userID uint, page BoardPage) ([]models.Board, error)
 	FindDetail(ctx context.Context, boardID uint) (*models.Board, error)
 	UpdateDetails(ctx context.Context, boardID uint, title, description string) error
 	Delete(ctx context.Context, boardID uint) error
@@ -69,6 +73,28 @@ func (r *boardRepository) AddMember(ctx context.Context, member *models.BoardMem
 	return r.db.WithContext(ctx).Create(member).Error
 }
 
+func (r *boardRepository) UpdateMemberRole(ctx context.Context, boardID, userID uint, role string) error {
+	return r.db.WithContext(ctx).
+		Model(&models.BoardMember{}).
+		Where("board_id = ? AND user_id = ?", boardID, userID).
+		Update("role", role).Error
+}
+
+func (r *boardRepository) RemoveMember(ctx context.Context, boardID, userID uint) error {
+	return r.db.WithContext(ctx).
+		Where("board_id = ? AND user_id = ?", boardID, userID).
+		Delete(&models.BoardMember{}).Error
+}
+
+func (r *boardRepository) CountAdmins(ctx context.Context, boardID uint) (int64, error) {
+	var count int64
+	err := r.db.WithContext(ctx).
+		Model(&models.BoardMember{}).
+		Where("board_id = ? AND role = ?", boardID, models.RoleAdmin).
+		Count(&count).Error
+	return count, err
+}
+
 func (r *boardRepository) FindMember(ctx context.Context, boardID, userID uint) (*models.BoardMember, error) {
 	var member models.BoardMember
 	err := r.db.WithContext(ctx).
@@ -92,15 +118,31 @@ func (r *boardRepository) Exists(ctx context.Context, boardID uint) (bool, error
 	return count > 0, nil
 }
 
-func (r *boardRepository) ListForUser(ctx context.Context, userID uint) ([]models.Board, error) {
+func (r *boardRepository) ListForUser(ctx context.Context, userID uint, page BoardPage) ([]models.Board, error) {
 	boards := make([]models.Board, 0)
-	err := r.db.WithContext(ctx).
+
+	query := r.db.WithContext(ctx).
 		Model(&models.Board{}).
 		Joins("JOIN board_members ON board_members.board_id = boards.id").
-		Where("board_members.user_id = ?", userID).
-		Order("boards.created_at DESC, boards.id DESC").
-		Find(&boards).Error
-	if err != nil {
+		Where("board_members.user_id = ?", userID)
+
+	// Keyset walk: strictly older than the cursor, in the same order the query
+	// sorts by. The tie-breaker keeps boards created in the same instant from
+	// being skipped or repeated.
+	if page.After != nil {
+		query = query.Where(
+			"(boards.created_at, boards.id) < (?, ?)",
+			time.Unix(0, page.After.CreatedAtUnix).UTC(),
+			page.After.ID,
+		)
+	}
+
+	query = query.Order("boards.created_at DESC, boards.id DESC")
+	if page.Limit > 0 {
+		query = query.Limit(page.Limit)
+	}
+
+	if err := query.Find(&boards).Error; err != nil {
 		return nil, err
 	}
 

@@ -16,18 +16,25 @@ type CreateBoardInput struct {
 }
 
 type BoardService struct {
-	boards repository.BoardRepository
-	users  repository.UserRepository
-	events Broadcaster
+	boards   repository.BoardRepository
+	users    repository.UserRepository
+	events   Broadcaster
+	recorder ActivityRecorder
 }
 
 func NewBoardService(boards repository.BoardRepository, users repository.UserRepository, events Broadcaster) *BoardService {
 	return &BoardService{boards: boards, users: users, events: events}
 }
 
+// WithRecorder enables the board activity trail for this service.
+func (s *BoardService) WithRecorder(recorder ActivityRecorder) *BoardService {
+	s.recorder = recorder
+	return s
+}
+
 // List returns every board the user belongs to.
-func (s *BoardService) List(ctx context.Context, userID uint) ([]models.Board, error) {
-	return s.boards.ListForUser(ctx, userID)
+func (s *BoardService) List(ctx context.Context, userID uint, page repository.BoardPage) ([]models.Board, error) {
+	return s.boards.ListForUser(ctx, userID, page)
 }
 
 // Create builds a board with an admin membership and the default columns.
@@ -130,6 +137,114 @@ func (s *BoardService) AddMember(ctx context.Context, userID, boardID uint, emai
 	member.User = *user
 
 	broadcast(s.events, boardID, ws.EventMemberAdded, member, userID)
+	recordActivity(s.recorder, ctx, boardID, userID, ActionMemberAdded, entityMember, member.UserID, user.Email)
 
+	return member, nil
+}
+
+// UpdateMemberRole promotes or demotes an existing member. Admin only, and the
+// board must keep at least one admin.
+func (s *BoardService) UpdateMemberRole(ctx context.Context, actorID, boardID, targetUserID uint, role string) (*models.BoardMember, error) {
+	if _, err := requireBoardAdmin(ctx, s.boards, boardID, actorID); err != nil {
+		return nil, err
+	}
+
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role != models.RoleAdmin && role != models.RoleMember {
+		return nil, ErrInvalidRole
+	}
+
+	member, err := s.boards.FindMember(ctx, boardID, targetUserID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrBoardMemberNotFound
+		}
+		return nil, err
+	}
+
+	if member.Role == role {
+		return s.memberWithUser(ctx, member)
+	}
+
+	if member.Role == models.RoleAdmin && role == models.RoleMember {
+		admins, err := s.boards.CountAdmins(ctx, boardID)
+		if err != nil {
+			return nil, err
+		}
+		if admins <= 1 {
+			return nil, ErrLastAdmin
+		}
+	}
+
+	if err := s.boards.UpdateMemberRole(ctx, boardID, targetUserID, role); err != nil {
+		return nil, err
+	}
+	member.Role = role
+
+	updated, err := s.memberWithUser(ctx, member)
+	if err != nil {
+		return nil, err
+	}
+	broadcast(s.events, boardID, ws.EventMemberUpdated, updated, actorID)
+	recordActivity(s.recorder, ctx, boardID, actorID, ActionMemberRole, entityMember, updated.UserID,
+		updated.User.Email+" → "+updated.Role)
+	return updated, nil
+}
+
+// RemoveMember lets an admin remove somebody else, or any member remove
+// themselves (leave the board). The last admin cannot be removed.
+func (s *BoardService) RemoveMember(ctx context.Context, actorID, boardID, targetUserID uint) error {
+	actor, err := requireMember(ctx, s.boards, boardID, actorID)
+	if err != nil {
+		return err
+	}
+	if actorID != targetUserID && actor.Role != models.RoleAdmin {
+		return ErrNotBoardAdmin
+	}
+
+	member, err := s.boards.FindMember(ctx, boardID, targetUserID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return ErrBoardMemberNotFound
+		}
+		return err
+	}
+
+	if member.Role == models.RoleAdmin {
+		admins, err := s.boards.CountAdmins(ctx, boardID)
+		if err != nil {
+			return err
+		}
+		if admins <= 1 {
+			return ErrLastAdmin
+		}
+	}
+
+	if err := s.boards.RemoveMember(ctx, boardID, targetUserID); err != nil {
+		return err
+	}
+	broadcast(s.events, boardID, ws.EventMemberRemoved, map[string]uint{
+		"board_id": boardID,
+		"user_id":  targetUserID,
+	}, actorID)
+
+	action := ActionMemberRemoved
+	if actorID == targetUserID {
+		action = ActionMemberLeft
+	}
+	recordActivity(s.recorder, ctx, boardID, actorID, action, entityMember, targetUserID, "")
+	return nil
+}
+
+// memberWithUser attaches the user record so the payload matches MEMBER_ADDED.
+func (s *BoardService) memberWithUser(ctx context.Context, member *models.BoardMember) (*models.BoardMember, error) {
+	user, err := s.users.FindByID(ctx, member.UserID)
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			return nil, ErrBoardMemberNotFound
+		}
+		return nil, err
+	}
+	member.User = *user
 	return member, nil
 }

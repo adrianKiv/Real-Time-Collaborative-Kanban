@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import { Loader2, Mail, UserPlus, X } from 'lucide-react'
 import { errorMessage } from '../api/axios.js'
+import useModalA11y from '../hooks/useModalA11y.js'
 
 export default function InviteMemberModal({ open, boardTitle, onClose, onInvite }) {
   const [email, setEmail] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const dialogRef = useModalA11y(open, onClose)
 
   useEffect(() => {
     if (!open) return
@@ -13,15 +15,6 @@ export default function InviteMemberModal({ open, boardTitle, onClose, onInvite 
     setError('')
     setBusy(false)
   }, [open])
-
-  useEffect(() => {
-    if (!open) return
-    const onKey = (event) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
 
   if (!open) return null
 
@@ -42,10 +35,19 @@ export default function InviteMemberModal({ open, boardTitle, onClose, onInvite 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
       <div className="absolute inset-0" onClick={onClose} aria-hidden="true" />
-      <div className="relative z-10 w-full max-w-md rounded-2xl border border-edge/80 bg-panel shadow-2xl shadow-black/60">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="invite-modal-title"
+        tabIndex={-1}
+        className="relative z-10 w-full max-w-md rounded-2xl border border-edge/80 bg-panel shadow-2xl shadow-black/60"
+      >
         <header className="flex items-start justify-between gap-3 border-b border-edge/60 px-5 py-3.5">
           <div>
-            <h2 className="text-sm font-semibold text-slate-100">Invite a member</h2>
+            <h2 id="invite-modal-title" className="text-sm font-semibold text-slate-100">
+              Invite a member
+            </h2>
             {boardTitle && <p className="truncate text-xs text-muted">{boardTitle}</p>}
           </div>
           <button
@@ -78,7 +80,7 @@ export default function InviteMemberModal({ open, boardTitle, onClose, onInvite 
               <input
                 type="email"
                 required
-                autoFocus
+                data-autofocus
                 value={email}
                 onChange={(event) => setEmail(event.target.value)}
                 placeholder="teammate@example.com"

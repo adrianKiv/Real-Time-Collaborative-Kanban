@@ -69,7 +69,8 @@ func (r *taskRepository) Delete(ctx context.Context, id uint) error {
 }
 
 // Move re-parents a task inside a single transaction, locking the row so two
-// concurrent drags cannot interleave.
+// concurrent drags cannot interleave. When fractional indexing runs out of
+// precision in the target column, that column is renumbered in the same tx.
 func (r *taskRepository) Move(ctx context.Context, id, toColumnID uint, position float64) error {
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var task models.Task
@@ -80,8 +81,41 @@ func (r *taskRepository) Move(ctx context.Context, id, toColumnID uint, position
 			return err
 		}
 
-		return tx.Model(&models.Task{}).
+		if err := tx.Model(&models.Task{}).
 			Where("id = ?", id).
-			Updates(map[string]any{"column_id": toColumnID, "position": position}).Error
+			Updates(map[string]any{"column_id": toColumnID, "position": position}).Error; err != nil {
+			return err
+		}
+
+		return rebalanceTasks(tx, toColumnID)
 	})
+}
+
+// rebalanceTasks renumbers a column when its positions no longer leave room for
+// midpoint inserts. The caller owns the transaction.
+func rebalanceTasks(tx *gorm.DB, columnID uint) error {
+	var tasks []models.Task
+	if err := tx.Select("id", "position").
+		Where("column_id = ?", columnID).
+		Order("position ASC, id ASC").
+		Find(&tasks).Error; err != nil {
+		return err
+	}
+
+	positions := make([]float64, len(tasks))
+	for i, task := range tasks {
+		positions[i] = task.Position
+	}
+	if !needsRebalance(positions) {
+		return nil
+	}
+
+	for i, task := range tasks {
+		if err := tx.Model(&models.Task{}).
+			Where("id = ?", task.ID).
+			Update("position", rebalancedPositions(len(tasks))[i]).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }

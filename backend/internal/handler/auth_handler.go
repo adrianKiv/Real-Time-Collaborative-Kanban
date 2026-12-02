@@ -33,8 +33,14 @@ type loginRequest struct {
 }
 
 type authResponse struct {
-	User  *models.User `json:"user"`
-	Token string       `json:"token"`
+	User         *models.User `json:"user"`
+	Token        string       `json:"token"`
+	RefreshToken string       `json:"refresh_token,omitempty"`
+	ExpiresIn    int64        `json:"expires_in,omitempty"`
+}
+
+type refreshRequest struct {
+	RefreshToken string `json:"refresh_token" binding:"required"`
 }
 
 // POST /api/auth/register
@@ -45,7 +51,7 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
-	user, token, err := h.auth.Register(c.Request.Context(), req.Name, req.Email, req.Password, req.AvatarURL)
+	session, err := h.auth.Register(c.Request.Context(), req.Name, req.Email, req.Password, req.AvatarURL)
 	if err != nil {
 		if errors.Is(err, service.ErrEmailExists) {
 			utils.Fail(c, http.StatusConflict, err.Error())
@@ -55,7 +61,12 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
-	utils.Created(c, authResponse{User: user, Token: token})
+	utils.Created(c, authResponse{
+		User:         session.User,
+		Token:        session.AccessToken,
+		RefreshToken: session.RefreshToken,
+		ExpiresIn:    session.ExpiresIn,
+	})
 }
 
 // POST /api/auth/login
@@ -66,7 +77,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	user, token, err := h.auth.Login(c.Request.Context(), req.Email, req.Password)
+	session, err := h.auth.Login(c.Request.Context(), req.Email, req.Password)
 	if err != nil {
 		if errors.Is(err, service.ErrInvalidCredentials) {
 			utils.Fail(c, http.StatusUnauthorized, err.Error())
@@ -76,7 +87,56 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		return
 	}
 
-	utils.OK(c, authResponse{User: user, Token: token})
+	utils.OK(c, authResponse{
+		User:         session.User,
+		Token:        session.AccessToken,
+		RefreshToken: session.RefreshToken,
+		ExpiresIn:    session.ExpiresIn,
+	})
+}
+
+// POST /api/auth/refresh
+func (h *AuthHandler) Refresh(c *gin.Context) {
+	var req refreshRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.FailWithDetails(c, http.StatusBadRequest, "invalid request body", err.Error())
+		return
+	}
+
+	session, err := h.auth.Refresh(c.Request.Context(), req.RefreshToken)
+	if err != nil {
+		if errors.Is(err, service.ErrInvalidRefreshToken) {
+			utils.Fail(c, http.StatusUnauthorized, err.Error())
+			return
+		}
+		utils.Fail(c, http.StatusInternalServerError, "failed to refresh session")
+		return
+	}
+
+	utils.OK(c, authResponse{
+		User:         session.User,
+		Token:        session.AccessToken,
+		RefreshToken: session.RefreshToken,
+		ExpiresIn:    session.ExpiresIn,
+	})
+}
+
+// POST /api/auth/logout
+func (h *AuthHandler) Logout(c *gin.Context) {
+	var req refreshRequest
+	// A malformed body still logs the caller out on the client; the refresh
+	// token simply never gets revoked.
+	if err := c.ShouldBindJSON(&req); err != nil {
+		utils.OK(c, gin.H{"status": "logged out"})
+		return
+	}
+
+	if err := h.auth.Logout(c.Request.Context(), req.RefreshToken); err != nil {
+		utils.Fail(c, http.StatusInternalServerError, "failed to log out")
+		return
+	}
+
+	utils.OK(c, gin.H{"status": "logged out"})
 }
 
 // GET /api/auth/me (protected)

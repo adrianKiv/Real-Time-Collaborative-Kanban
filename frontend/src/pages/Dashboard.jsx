@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { ArrowRight, Columns3, Loader2, LogOut, Plus, Users, X } from 'lucide-react'
+import { ArrowRight, Columns3, Loader2, LogOut, Plus, Search, Users, X } from 'lucide-react'
 import api, { errorMessage } from '../api/axios.js'
 import { useAuth } from '../context/AuthContext.jsx'
 import { initials } from '../utils/helpers.js'
@@ -9,6 +9,9 @@ export default function Dashboard() {
   const { user, logout } = useAuth()
   const navigate = useNavigate()
   const [boards, setBoards] = useState([])
+  const [nextCursor, setNextCursor] = useState('')
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [query, setQuery] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [creating, setCreating] = useState(false)
@@ -20,7 +23,9 @@ export default function Dashboard() {
     api
       .get('/boards')
       .then(({ data }) => {
-        if (!cancelled) setBoards(data.data.boards ?? [])
+        if (cancelled) return
+        setBoards(data.data.boards ?? [])
+        setNextCursor(data.data.next_cursor ?? '')
       })
       .catch((err) => {
         if (!cancelled) setError(errorMessage(err, 'Unable to load boards'))
@@ -32,6 +37,21 @@ export default function Dashboard() {
       cancelled = true
     }
   }, [])
+
+  // Keyset pagination: each page is fetched with the cursor of the last board.
+  async function loadMore() {
+    if (!nextCursor || loadingMore) return
+    setLoadingMore(true)
+    try {
+      const { data } = await api.get('/boards', { params: { cursor: nextCursor } })
+      setBoards((previous) => [...previous, ...(data.data.boards ?? [])])
+      setNextCursor(data.data.next_cursor ?? '')
+    } catch (err) {
+      setError(errorMessage(err, 'Unable to load more boards'))
+    } finally {
+      setLoadingMore(false)
+    }
+  }
 
   async function handleCreate(event) {
     event.preventDefault()
@@ -49,6 +69,16 @@ export default function Dashboard() {
       setBusy(false)
     }
   }
+
+  // Local-only filter: the list endpoint has no search parameter yet (P1-9).
+  const needle = query.trim().toLowerCase()
+  const visibleBoards = needle
+    ? boards.filter((board) =>
+        [board.title, board.description].some((value) =>
+          (value ?? '').toLowerCase().includes(needle),
+        ),
+      )
+    : boards
 
   return (
     <div className="min-h-full">
@@ -87,17 +117,32 @@ export default function Dashboard() {
           <div>
             <h1 className="text-2xl font-semibold tracking-tight">Your boards</h1>
             <p className="mt-1 text-sm text-muted">
-              {boards.length} board{boards.length === 1 ? '' : 's'} you collaborate on
+              {needle
+                ? `${visibleBoards.length} of ${boards.length} boards match “${query.trim()}”`
+                : `${boards.length} board${boards.length === 1 ? '' : 's'} you collaborate on`}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setCreating((prev) => !prev)}
-            className="flex items-center gap-2 rounded-lg bg-brand px-3.5 py-2 text-sm font-semibold text-ink transition hover:bg-brand-soft"
-          >
-            {creating ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
-            {creating ? 'Cancel' : 'New board'}
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="relative">
+              <span className="sr-only">Search boards</span>
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" />
+              <input
+                type="search"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="Search boards…"
+                className="w-44 rounded-lg border border-edge bg-panel/70 py-2 pl-8 pr-2 text-sm text-slate-200 outline-none placeholder:text-slate-500 focus:border-brand focus:ring-2 focus:ring-brand/30 sm:w-56"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={() => setCreating((prev) => !prev)}
+              className="flex items-center gap-2 rounded-lg bg-brand px-3.5 py-2 text-sm font-semibold text-ink transition hover:bg-brand-soft"
+            >
+              {creating ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
+              {creating ? 'Cancel' : 'New board'}
+            </button>
+          </div>
         </div>
 
         {error && (
@@ -150,16 +195,21 @@ export default function Dashboard() {
           <div className="mt-10 flex items-center gap-2 text-sm text-muted">
             <Loader2 className="h-4 w-4 animate-spin" /> Loading boards…
           </div>
-        ) : boards.length === 0 ? (
+        ) : visibleBoards.length === 0 ? (
           <div className="mt-10 rounded-2xl border border-dashed border-edge/80 bg-panel/40 p-10 text-center">
-            <p className="text-sm font-medium text-slate-200">No boards yet</p>
+            <p className="text-sm font-medium text-slate-200">
+              {needle ? 'No boards match your search' : 'No boards yet'}
+            </p>
             <p className="mt-1 text-sm text-muted">
-              Create your first board — it comes with To Do, In Progress and Done.
+              {needle
+                ? 'Try a different word, or clear the search to see every board.'
+                : 'Create your first board — it comes with To Do, In Progress and Done.'}
             </p>
           </div>
         ) : (
-          <ul className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {boards.map((board) => (
+          <>
+            <ul className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {visibleBoards.map((board) => (
               <li key={board.id}>
                 <Link
                   to={`/boards/${board.id}`}
@@ -196,6 +246,20 @@ export default function Dashboard() {
               </li>
             ))}
           </ul>
+            {nextCursor && !needle && (
+              <div className="mt-8 flex justify-center">
+                <button
+                  type="button"
+                  onClick={loadMore}
+                  disabled={loadingMore}
+                  className="flex items-center gap-2 rounded-lg border border-edge bg-panel/70 px-4 py-2 text-sm font-medium text-slate-200 transition hover:border-brand/50 hover:text-foreground disabled:opacity-60"
+                >
+                  {loadingMore && <Loader2 className="h-4 w-4 animate-spin" />}
+                  {loadingMore ? 'Loading…' : 'Load more boards'}
+                </button>
+              </div>
+            )}
+          </>
         )}
       </main>
     </div>

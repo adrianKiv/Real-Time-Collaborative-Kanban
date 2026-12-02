@@ -31,14 +31,21 @@ type UpdateTaskInput struct {
 }
 
 type TaskService struct {
-	tasks   repository.TaskRepository
-	columns repository.ColumnRepository
-	boards  repository.BoardRepository
-	events  Broadcaster
+	tasks    repository.TaskRepository
+	columns  repository.ColumnRepository
+	boards   repository.BoardRepository
+	events   Broadcaster
+	recorder ActivityRecorder
 }
 
 func NewTaskService(tasks repository.TaskRepository, columns repository.ColumnRepository, boards repository.BoardRepository, events Broadcaster) *TaskService {
 	return &TaskService{tasks: tasks, columns: columns, boards: boards, events: events}
+}
+
+// WithRecorder enables the board activity trail for this service.
+func (s *TaskService) WithRecorder(recorder ActivityRecorder) *TaskService {
+	s.recorder = recorder
+	return s
 }
 
 // Create appends a task to the bottom of a column.
@@ -87,6 +94,7 @@ func (s *TaskService) Create(ctx context.Context, userID, columnID uint, in Crea
 	}
 
 	broadcast(s.events, column.BoardID, ws.EventTaskCreated, created, userID)
+	recordActivity(s.recorder, ctx, column.BoardID, userID, ActionTaskCreated, entityTask, created.ID, created.Title)
 
 	return created, nil
 }
@@ -153,6 +161,7 @@ func (s *TaskService) Update(ctx context.Context, userID, taskID uint, in Update
 
 	if len(values) > 0 {
 		broadcast(s.events, boardID, ws.EventTaskUpdated, updated, userID)
+		recordActivity(s.recorder, ctx, boardID, userID, ActionTaskUpdated, entityTask, updated.ID, updated.Title)
 	}
 
 	return updated, nil
@@ -174,6 +183,7 @@ func (s *TaskService) Delete(ctx context.Context, userID, taskID uint) error {
 		"board_id":  boardID,
 		"column_id": task.ColumnID,
 	}, userID)
+	recordActivity(s.recorder, ctx, boardID, userID, ActionTaskDeleted, entityTask, task.ID, task.Title)
 
 	return nil
 }
@@ -210,6 +220,8 @@ func (s *TaskService) Move(ctx context.Context, userID, taskID uint, toColumnID 
 	}
 
 	broadcast(s.events, boardID, ws.EventTaskMoved, moved, userID)
+	recordActivity(s.recorder, ctx, boardID, userID, ActionTaskMoved, entityTask, moved.ID,
+		moved.Title+" → "+target.Title)
 
 	return moved, nil
 }

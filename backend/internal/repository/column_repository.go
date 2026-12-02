@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"kanban/internal/models"
 )
@@ -64,10 +65,53 @@ func (r *columnRepository) UpdateTitle(ctx context.Context, id uint, title strin
 }
 
 func (r *columnRepository) UpdatePosition(ctx context.Context, id uint, position float64) error {
-	return r.db.WithContext(ctx).
-		Model(&models.Column{}).
-		Where("id = ?", id).
-		Update("position", position).Error
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var column models.Column
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&column, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrNotFound
+			}
+			return err
+		}
+
+		if err := tx.Model(&models.Column{}).
+			Where("id = ?", id).
+			Update("position", position).Error; err != nil {
+			return err
+		}
+
+		return rebalanceColumns(tx, column.BoardID)
+	})
+}
+
+// rebalanceColumns renumbers a board's columns when their gaps collapse, so the
+// midpoint strategies on both sides keep room to insert. Caller owns the tx.
+func rebalanceColumns(tx *gorm.DB, boardID uint) error {
+	var columns []models.Column
+	if err := tx.Select("id", "position").
+		Where("board_id = ?", boardID).
+		Order("position ASC, id ASC").
+		Find(&columns).Error; err != nil {
+		return err
+	}
+
+	positions := make([]float64, len(columns))
+	for i, column := range columns {
+		positions[i] = column.Position
+	}
+	if !needsRebalance(positions) {
+		return nil
+	}
+
+	renumbered := rebalancedPositions(len(columns))
+	for i, column := range columns {
+		if err := tx.Model(&models.Column{}).
+			Where("id = ?", column.ID).
+			Update("position", renumbered[i]).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *columnRepository) Delete(ctx context.Context, id uint) error {

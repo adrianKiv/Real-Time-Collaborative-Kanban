@@ -1,0 +1,758 @@
+openapi: 3.0.3
+info:
+  title: Kiv Kanban API
+  version: 1.0.0
+  description: |
+    REST + WebSocket API untuk Kanban kolaboratif real-time.
+
+    Semua respons sukses memakai envelope `{"data": ...}`, semua respons gagal
+    memakai `{"error": "message"}`. Endpoint bertanda butuh header
+    `Authorization: Bearer <jwt>`.
+
+    Perubahan realtime dikirim lewat WebSocket `GET /ws/boards/{id}?token=<jwt>`
+    dengan envelope `{"event": "...", "payload": ..., "sender_id": <uint>}`.
+servers:
+  - url: http://localhost:8080/api
+    description: Local development
+tags:
+  - name: Auth
+  - name: Boards
+  - name: Columns
+  - name: Tasks
+  - name: Realtime
+  - name: Ops
+
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Daftar akun baru
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password]
+              properties:
+                name: { type: string, minLength: 2, maxLength: 120 }
+                email: { type: string, format: email, maxLength: 190 }
+                password: { type: string, minLength: 8, maxLength: 72 }
+                avatar_url: { type: string, format: uri, maxLength: 500 }
+      responses:
+        '201':
+          description: Akun dibuat (langsung login)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/AuthPayload' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Login, mengembalikan JWT
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string }
+      responses:
+        '200':
+          description: Token baru
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/AuthPayload' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Tukar refresh token lama dengan pasangan token baru (rotasi)
+      description: |
+        Token yang dikirim langsung dicabut. Memakai ulang token yang sudah
+        dicabut dianggap indikasi pencurian dan mencabut SEMUA sesi user
+        tersebut, sehingga pemegang sah harus login ulang.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        '200':
+          description: Pasangan token baru
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/AuthPayload' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Cabut refresh token (idempoten)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        '200':
+          description: Token dicabut (token tak dikenal juga dianggap berhasil)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      status: { type: string, example: logged out }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Profil user dari token
+      responses:
+        '200':
+          description: Profil
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      user: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /boards:
+    get:
+      tags: [Boards]
+      summary: Board milik/gabungan user (keyset pagination)
+      parameters:
+        - name: limit
+          in: query
+          description: Jumlah board per halaman (default 50, maksimum 100)
+          schema: { type: integer, default: 50, minimum: 1, maximum: 100 }
+        - name: cursor
+          in: query
+          description: Nilai `next_cursor` dari halaman sebelumnya
+          schema: { type: string }
+      responses:
+        '200':
+          description: Daftar board (urutan terbaru)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      boards:
+                        type: array
+                        items: { $ref: '#/components/schemas/BoardSummary' }
+                      next_cursor:
+                        type: string
+                        description: Kosong berarti halaman terakhir
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [Boards]
+      summary: Buat board + 3 kolom default
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string, maxLength: 160 }
+                description: { type: string, maxLength: 2000 }
+      responses:
+        '201':
+          description: Board lengkap dengan kolom To Do / In Progress / Done
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      board: { $ref: '#/components/schemas/Board' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /boards/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer, minimum: 1 } }
+    get:
+      tags: [Boards]
+      summary: Detail board (member + kolom + task)
+      responses:
+        '200':
+          description: Board
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      board: { $ref: '#/components/schemas/Board' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Boards]
+      summary: Ubah judul/deskripsi (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string, maxLength: 160 }
+                description: { type: string, maxLength: 2000 }
+      responses:
+        '200':
+          description: Board terbaru
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      board: { $ref: '#/components/schemas/Board' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [Boards]
+      summary: Hapus board (admin)
+      responses:
+        '204': { description: Terhapus }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /boards/{id}/members:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+    post:
+      tags: [Boards]
+      summary: Undang member lewat email (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '201':
+          description: Member ditambahkan
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      member: { $ref: '#/components/schemas/Member' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /boards/{id}/members/{userId}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+      - { name: userId, in: path, required: true, schema: { type: integer } }
+    put:
+      tags: [Boards]
+      summary: Ubah role member (admin)
+      description: Board wajib punya minimal satu admin; demote admin terakhir → 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [admin, member] }
+      responses:
+        '200':
+          description: Member terbaru
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      member: { $ref: '#/components/schemas/Member' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+    delete:
+      tags: [Boards]
+      summary: Keluarkan member / keluar dari board
+      description: |
+        Admin boleh mengeluarkan siapa pun; member hanya boleh mengeluarkan
+        dirinya sendiri. Admin terakhir tidak boleh keluar (409).
+      responses:
+        '200':
+          description: Member dihapus
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      removed_user_id: { type: integer }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /boards/{id}/activities:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [Boards]
+      summary: Jejak aktivitas board (member)
+      description: |
+        Entri terbaru lebih dulu. Setiap perubahan task/member/board menulis satu
+        baris dan menyiarkan event `ACTIVITY_CREATED` ke room WebSocket board.
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, default: 50, minimum: 1, maximum: 200 }
+      responses:
+        '200':
+          description: Daftar aktivitas
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      activities:
+                        type: array
+                        items: { $ref: '#/components/schemas/Activity' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /boards/{id}/columns:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+    post:
+      tags: [Columns]
+      summary: Tambah kolom di akhir board
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string, maxLength: 160 }
+      responses:
+        '201':
+          description: Kolom dibuat
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      column: { $ref: '#/components/schemas/Column' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /columns/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+    put:
+      tags: [Columns]
+      summary: Ganti judul kolom
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string, maxLength: 160 }
+      responses:
+        '200':
+          description: Kolom terbaru
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      column: { $ref: '#/components/schemas/Column' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [Columns]
+      summary: Hapus kolom beserta task di dalamnya
+      responses:
+        '204': { description: Terhapus }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /columns/{id}/move:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+    patch:
+      tags: [Columns]
+      summary: Pindah urutan kolom
+      description: Bila jarak posisi antar kolom < 1e-6, seluruh board di-renumber 1000, 2000, … dalam satu transaksi.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [new_position]
+              properties:
+                new_position: { type: number, format: double }
+      responses:
+        '200':
+          description: Kolom terbaru
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      column: { $ref: '#/components/schemas/Column' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /columns/{id}/tasks:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+    post:
+      tags: [Tasks]
+      summary: Tambah task di bawah kolom
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string, maxLength: 200 }
+                description: { type: string, maxLength: 5000 }
+                priority: { type: string, enum: [low, medium, high], default: medium }
+                assignee_id: { type: integer, nullable: true }
+                due_date: { type: string, format: date-time, nullable: true }
+      responses:
+        '201':
+          description: Task dibuat
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      task: { $ref: '#/components/schemas/Task' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /tasks/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+    put:
+      tags: [Tasks]
+      summary: Ubah task (partial)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string, maxLength: 200 }
+                description: { type: string, maxLength: 5000 }
+                priority: { type: string, enum: [low, medium, high] }
+                assignee_id: { type: integer, nullable: true, description: 'null/0 = lepas assignee' }
+                due_date: { type: string, format: date-time, nullable: true }
+      responses:
+        '200':
+          description: Task terbaru
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      task: { $ref: '#/components/schemas/Task' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [Tasks]
+      summary: Hapus task
+      responses:
+        '204': { description: Terhapus }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /tasks/{id}/move:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: integer } }
+    patch:
+      tags: [Tasks]
+      summary: Pindah task antar/dalam kolom
+      description: |
+        Dijalankan dalam satu transaksi dengan row lock. Bila posisi di kolom
+        tujuan tidak lagi menyisakan jarak > 1e-6, kolom itu di-renumber
+        1000, 2000, … agar drag berikutnya tetap deterministik.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to_column_id, new_position]
+              properties:
+                to_column_id: { type: integer }
+                new_position: { type: number, format: double }
+      responses:
+        '200':
+          description: Task terbaru
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      task: { $ref: '#/components/schemas/Task' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /health:
+    get:
+      tags: [Ops]
+      summary: Readiness probe (ping DB ≤1 dtk)
+      security: []
+      responses:
+        '200':
+          description: Sehat
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      status: { type: string, example: ok }
+        '503':
+          description: Database tidak tersedia
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string, example: database unavailable }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    User:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        email: { type: string, format: email }
+        avatar_url: { type: string }
+        created_at: { type: string, format: date-time }
+
+    Member:
+      type: object
+      properties:
+        board_id: { type: integer }
+        user_id: { type: integer }
+        role: { type: string, enum: [admin, member] }
+        user: { $ref: '#/components/schemas/User' }
+
+    Column:
+      type: object
+      properties:
+        id: { type: integer }
+        board_id: { type: integer }
+        title: { type: string }
+        position: { type: number, format: double }
+        tasks:
+          type: array
+          items: { $ref: '#/components/schemas/Task' }
+
+    Task:
+      type: object
+      properties:
+        id: { type: integer }
+        column_id: { type: integer }
+        title: { type: string }
+        description: { type: string }
+        priority: { type: string, enum: [low, medium, high] }
+        position: { type: number, format: double }
+        assignee_id: { type: integer, nullable: true }
+        assignee: { $ref: '#/components/schemas/User' }
+        due_date: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    BoardSummary:
+      type: object
+      properties:
+        id: { type: integer }
+        title: { type: string }
+        description: { type: string }
+        owner_id: { type: integer }
+        created_at: { type: string, format: date-time }
+        member_count: { type: integer }
+        column_count: { type: integer }
+
+    Board:
+      allOf:
+        - $ref: '#/components/schemas/BoardSummary'
+        - type: object
+          properties:
+            owner: { $ref: '#/components/schemas/User' }
+            members:
+              type: array
+              items: { $ref: '#/components/schemas/Member' }
+            columns:
+              type: array
+              items: { $ref: '#/components/schemas/Column' }
+
+    AuthPayload:
+      type: object
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        token: { type: string, description: JWT HS256 akses, umur 30 menit }
+        refresh_token: { type: string, description: Token rotasi, umur 30 hari }
+        expires_in: { type: integer, description: Umur access token (detik), example: 1800 }
+
+    Activity:
+      type: object
+      properties:
+        id: { type: integer }
+        board_id: { type: integer }
+        actor_id: { type: integer }
+        actor: { $ref: '#/components/schemas/User' }
+        action:
+          type: string
+          example: task.moved
+          description: |
+            Salah satu dari task.created, task.updated, task.moved, task.deleted,
+            member.added, member.role_changed, member.removed, member.left,
+            board.updated.
+        entity_type: { type: string, enum: [task, member, board, column] }
+        entity_id: { type: integer }
+        summary: { type: string, maxLength: 200 }
+        created_at: { type: string, format: date-time }
+
+    Error:
+      type: object
+      properties:
+        error: { type: string, example: you do not have access to this board }
+
+  responses:
+    BadRequest:
+      description: Body/parameter tidak valid
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Unauthorized:
+      description: Token tidak ada / kedaluwarsa
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: Bukan member board atau bukan admin
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Resource tidak ditemukan
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: Duplikat / aturan bisnis (mis. admin terakhir)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    TooManyRequests:
+      description: Rate limit (5 permintaan/menit/IP untuk auth)
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: Detik sampai boleh mencoba lagi
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }

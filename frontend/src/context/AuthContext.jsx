@@ -9,6 +9,12 @@ export function AuthProvider({ children }) {
   const [ready, setReady] = useState(false)
 
   const logout = useCallback(() => {
+    const refreshToken = tokenStore.getRefresh()
+    // Revoke server-side first (fire and forget): a copied token must stop
+    // working after logout, not just disappear from this browser.
+    if (refreshToken) {
+      api.post('/auth/logout', { refresh_token: refreshToken }).catch(() => {})
+    }
     tokenStore.clear()
     setUser(null)
   }, [])
@@ -47,6 +53,7 @@ export function AuthProvider({ children }) {
   const login = useCallback(async (email, password) => {
     const { data } = await api.post('/auth/login', { email, password })
     tokenStore.set(data.data.token)
+    tokenStore.setRefresh(data.data.refresh_token)
     setUser(data.data.user)
     return data.data.user
   }, [])
@@ -54,6 +61,7 @@ export function AuthProvider({ children }) {
   const register = useCallback(async (name, email, password) => {
     const { data } = await api.post('/auth/register', { name, email, password })
     tokenStore.set(data.data.token)
+    tokenStore.setRefresh(data.data.refresh_token)
     setUser(data.data.user)
     return data.data.user
   }, [])
